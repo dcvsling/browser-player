@@ -1,5 +1,6 @@
 // @ts-nocheck
 import { createPlayerUpdateAction } from "./player-update.js";
+import { createPlaybackCheckpoint, isPlaybackBusy } from "./playback-checkpoint.js";
 import { APP_CONFIG } from "./config.js";
 import { CloudThumbnailUnavailableError, cloudThumbnailAutoRetry, downloadCloudThumbnail } from "./cloud-thumbnail.js";
 import { initAuth, login, logout, getAccessToken, getAccount } from "./auth.js";
@@ -37,6 +38,7 @@ import {
 } from "./thumbnail-cache.js";
 
 const state = loadState();
+const playbackCheckpoint = createPlaybackCheckpoint(() => saveState(state));
 const DEFAULT_HOTKEYS = {
   playPause: "",
   seekBack: "",
@@ -1946,7 +1948,7 @@ async function processScheduleQueue() {
   if (scheduleProcessing) return;
   scheduleProcessing = true;
   try {
-    while (true) {
+    while (!isPlaybackBusy(dom.video)) {
       const pending = getBackgroundJobs().filter((job) => job.status === "pending");
       if (!pending.length) break;
       const batch = pending.slice(0, getScheduleBatchSize());
@@ -3066,13 +3068,18 @@ function bindEvents() {
     persistAndRender();
   });
 
-  dom.video.addEventListener("ended", () => playNext());
+  dom.video.addEventListener("ended", () => {
+    wakeScheduleProcessor();
+    playNext();
+  });
   dom.video.addEventListener("error", () => recoverCurrentPlayback());
   dom.video.addEventListener("play", () => {
     syncPlayerPrefs();
     updateAppTitle();
   });
   dom.video.addEventListener("pause", () => {
+    playbackCheckpoint.flush();
+    wakeScheduleProcessor();
     syncPlayerPrefs();
     updateAppTitle();
   });
@@ -3087,7 +3094,15 @@ function bindEvents() {
   dom.video.addEventListener("timeupdate", () => {
     state.playback.currentTime = dom.video.currentTime;
     updatePlaybackProgress(dom.video.currentTime, dom.video.duration);
-    saveState(state);
+    playbackCheckpoint.mark();
+  });
+  dom.video.addEventListener("seeked", () => {
+    playbackCheckpoint.flush();
+    if (dom.video.paused) wakeScheduleProcessor();
+  });
+  window.addEventListener("pagehide", () => playbackCheckpoint.flush());
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) playbackCheckpoint.flush();
   });
 
   dom.progressInput.addEventListener("input", () => {
@@ -3199,7 +3214,7 @@ async function bootstrap() {
   window.setInterval(async () => {
     const source = getActiveSource();
     if (source?.type !== "onedrive") return;
-    if (!getAccount()) return;
+    if (!getAccount() || isSyncing || isPlaybackBusy(dom.video)) return;
     try {
       await syncCloudVideos({ force: false });
     } catch (error) {
