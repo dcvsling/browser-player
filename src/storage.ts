@@ -1,3 +1,4 @@
+import { CLOUD_THUMBNAIL_UNAVAILABLE, hasThumbnailProcessingFailure } from "./cloud-thumbnail.js";
 import { APP_CONFIG } from "./config.js";
 
 const CLOUD_CACHE_VERSION = 2;
@@ -264,20 +265,29 @@ function normalizeBackground(background) {
     batchSize: Number.isFinite(batchSize) && batchSize > 0 ? Math.min(12, Math.max(1, Math.round(batchSize))) : 2,
     jobs: jobs
       .filter((job) => job && job.id && job.type && job.sourceId && job.trackId)
-      .map((job) => ({
-        id: String(job.id),
-        type: ["cloudThumbnailDownload", "localRuntimePersist"].includes(job.type)
-          ? job.type
-          : "localThumbnailExtract",
-        sourceId: String(job.sourceId),
-        trackId: String(job.trackId),
-        status: ["pending", "running", "done", "failed"].includes(job.status) ? job.status : "pending",
-        progress: Number.isFinite(Number(job.progress)) ? Math.max(0, Math.min(1, Number(job.progress))) : 0,
-        message: String(job.message || ""),
-        createdAt: job.createdAt ? String(job.createdAt) : new Date().toISOString(),
-        updatedAt: job.updatedAt ? String(job.updatedAt) : null,
-        error: job.error ? String(job.error) : "",
-      })),
+      .map((job) => {
+        const unavailable = job.type === "cloudThumbnailDownload" && (
+          job.status === "unavailable" ||
+          (job.status === "failed" && /\b406\b/.test(String(job.error || "")) &&
+            hasThumbnailProcessingFailure(job.error))
+        );
+        return {
+          id: String(job.id),
+          type: ["cloudThumbnailDownload", "localRuntimePersist"].includes(job.type)
+            ? job.type
+            : "localThumbnailExtract",
+          sourceId: String(job.sourceId),
+          trackId: String(job.trackId),
+          status: unavailable ? "unavailable" :
+            ["pending", "running", "done", "failed"].includes(job.status) ? job.status : "pending",
+          thumbnailRevision: job.thumbnailRevision == null ? null : String(job.thumbnailRevision),
+          progress: Number.isFinite(Number(job.progress)) ? Math.max(0, Math.min(1, Number(job.progress))) : 0,
+          message: unavailable ? CLOUD_THUMBNAIL_UNAVAILABLE : String(job.message || ""),
+          createdAt: job.createdAt ? String(job.createdAt) : new Date().toISOString(),
+          updatedAt: job.updatedAt ? String(job.updatedAt) : null,
+          error: !unavailable && job.error ? String(job.error) : "",
+        };
+      }),
   };
 }
 

@@ -1,5 +1,6 @@
 ﻿// @ts-nocheck
 import { APP_CONFIG } from "./config.js";
+import { CloudThumbnailUnavailableError, isOneDriveThumbnail406 } from "./cloud-thumbnail.js";
 
 const MAX_PAGE_FETCH = 5000;
 const DOWNLOAD_URL_FALLBACK_TTL_MS = 50 * 60 * 1000;
@@ -172,6 +173,7 @@ export async function fetchLatestThumbnailUrl(accessToken, track, options = {}) 
       Authorization: `Bearer ${accessToken}`,
     },
   });
+  if (await isOneDriveThumbnail406(res)) throw new CloudThumbnailUnavailableError();
   if (!res.ok) {
     throw await toGraphError("取得最新縮圖失敗", res);
   }
@@ -274,11 +276,15 @@ async function fetchAllPages(startUrl, accessToken, onProgress) {
       throw new Error(`分頁超過上限 ${MAX_PAGE_FETCH}，已中止同步。`);
     }
 
-    const res = await fetch(url, {
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-      },
-    });
+    const request = { headers: { Authorization: `Bearer ${accessToken}` } };
+    let res = await fetch(url, request);
+    if (await isOneDriveThumbnail406(res)) {
+      const metadataUrl = new URL(url);
+      if (metadataUrl.searchParams.get("$expand") === "thumbnails") {
+        metadataUrl.searchParams.delete("$expand");
+        res = await fetch(metadataUrl.toString(), request);
+      }
+    }
     if (!res.ok) {
       throw await toGraphError("Graph 讀取失敗", res);
     }
