@@ -1,6 +1,7 @@
 // @ts-nocheck
 import { createPlayerUpdateAction } from "./player-update.js";
 import { APP_CONFIG } from "./config.js";
+import { CloudThumbnailUnavailableError, cloudThumbnailAutoRetry, downloadCloudThumbnail } from "./cloud-thumbnail.js";
 import { initAuth, login, logout, getAccessToken, getAccount } from "./auth.js";
 import {
   fetchAllVideosViaDelta,
@@ -1510,14 +1511,6 @@ function createThumb(track) {
     hydratePersistedThumb(track, ph, thumbnailKey);
     return ph;
   }
-  if (track?.thumbnailUrl) {
-    const img = document.createElement("img");
-    img.className = "thumb";
-    img.src = track.thumbnailUrl;
-    img.alt = `${track.name} 縮圖`;
-    img.loading = "lazy";
-    return img;
-  }
   const ph = document.createElement("div");
   ph.className = "thumb-placeholder";
   ph.textContent = "MP4";
@@ -1782,15 +1775,19 @@ function getScheduleBatchSize() {
   return Number.isFinite(value) && value > 0 ? Math.min(12, Math.max(1, Math.round(value))) : 2;
 }
 
-function createBackgroundJob(type, sourceId, trackId) {
+function createBackgroundJob(type, sourceId, trackId, thumbnailRevision = "") {
   const id = `${type}:${sourceId}:${trackId}`;
   const jobs = getBackgroundJobs();
   const existing = jobs.find((job) => job.id === id);
   if (existing) {
-    if (existing.status === "failed") {
+    const action = cloudThumbnailAutoRetry(existing, thumbnailRevision);
+    if (action === "bind-revision") existing.thumbnailRevision = thumbnailRevision;
+    if (action === "retry") {
       existing.status = "pending";
       existing.progress = 0;
+      existing.message = "";
       existing.error = "";
+      existing.thumbnailRevision = thumbnailRevision;
       existing.updatedAt = new Date().toISOString();
     }
     return existing;
@@ -1839,7 +1836,7 @@ function enqueueCloudThumbnailJobs(sourceId, tracks) {
   (tracks || []).forEach((track) => {
     if (!track?.thumbnailUrl || track?.thumbnailKey) return;
     if (ensureCompletedThumbnailKey("cloudThumbnailDownload", sourceId, track)) return;
-    createBackgroundJob("cloudThumbnailDownload", sourceId, track.id);
+    createBackgroundJob("cloudThumbnailDownload", sourceId, track.id, track.modifiedAt || "");
   });
   saveState(state);
   renderSchedule();
@@ -1896,14 +1893,12 @@ async function processCloudThumbnailJob(job) {
   const source = findSourceById(job.sourceId);
   const track = source ? findTrackFromSourceById(source, job.trackId) : null;
   if (!track) throw new Error("找不到雲端影片。");
+  job.thumbnailRevision = track.modifiedAt || "";
   const token = await getAccessToken();
   const thumbnailUrl = await fetchLatestThumbnailUrl(token, track, {
     childrenEndpoint: source?.childrenEndpoint || APP_CONFIG.graph.childrenEndpoint,
   });
-  if (!thumbnailUrl) throw new Error("Graph 未提供可下載的最新縮圖。");
-  const response = await fetch(thumbnailUrl);
-  if (!response.ok) throw new Error(`下載縮圖失敗：${response.status}`);
-  const blob = await response.blob();
+  const blob = await downloadCloudThumbnail(thumbnailUrl);
   const key = makeThumbnailKey(job.sourceId, job.trackId);
   await saveThumbnailBlob(key, blob);
   const oldUrl = thumbnailObjectUrls.get(key);
@@ -1927,6 +1922,10 @@ async function runScheduleJob(job) {
     }
     updateJob(job, { status: "done", progress: 1, message: "已完成", error: "" });
   } catch (error) {
+    if (error instanceof CloudThumbnailUnavailableError) {
+      updateJob(job, { status: "unavailable", progress: 0, message: error.message, error: "" });
+      return;
+    }
     updateJob(job, {
       status: "failed",
       progress: 0,
@@ -1968,11 +1967,12 @@ function formatJobStatus(status) {
   if (status === "done") return "完成";
   if (status === "running") return "處理中";
   if (status === "failed") return "失敗";
+  if (status === "unavailable") return "無縮圖";
   return "等待中";
 }
 
 function retryScheduleJob(job) {
-  if (!job || job.status !== "failed") return;
+  if (!job || !["failed", "unavailable"].includes(job.status)) return;
   updateJob(job, {
     status: "pending",
     progress: 0,
@@ -1990,7 +1990,7 @@ function renderSchedule() {
       acc[job.status] = (acc[job.status] || 0) + 1;
       return acc;
     },
-    { pending: 0, running: 0, done: 0, failed: 0 }
+    { pending: 0, running: 0, done: 0, failed: 0, unavailable: 0 }
   );
   dom.scheduleBatchSizeInput.value = String(getScheduleBatchSize());
   dom.scheduleSummary.innerHTML = "";
@@ -1999,6 +1999,7 @@ function renderSchedule() {
     { status: "running", label: "處理中" },
     { status: "done", label: "完成" },
     { status: "failed", label: "失敗" },
+    { status: "unavailable", label: "無縮圖" },
   ].forEach(({ status, label }) => {
     const button = document.createElement("button");
     button.type = "button";
@@ -2024,7 +2025,7 @@ function renderSchedule() {
   [...visibleJobs].reverse().forEach((job) => {
     const li = document.createElement("li");
     li.className = `schedule-job schedule-job-${job.status}`;
-    if (job.status === "failed") {
+    if (["failed", "unavailable"].includes(job.status)) {
       li.tabIndex = 0;
       li.setAttribute("role", "button");
       li.setAttribute("aria-label", "重新嘗試此排程項目");
@@ -2050,6 +2051,12 @@ function renderSchedule() {
     progress.value = Number(job.progress || 0);
     progress.title = `${Math.round(Number(job.progress || 0) * 100)}%`;
     meta.append(title, status, progress);
+    if (job.status === "unavailable") {
+      const message = document.createElement("div");
+      message.className = "sync-info";
+      message.textContent = job.message;
+      meta.appendChild(message);
+    }
     if (job.error) {
       const error = document.createElement("div");
       error.className = "sync-info danger-text";
